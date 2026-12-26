@@ -6,7 +6,7 @@ VidTrans is a local, offline desktop application that translates videos from Eng
 
 To run the program without manually installing libraries or downloading models:
 
-1. Go to the **[Releases](https://github.com/mhmdfkyly8-ux/VidTrans/releases/tag/v1)** section.
+1. Go to the **[Releases](https://github.com/mhmdfkyly8-ux/VidTrans/releases/tag/v1.1)** section.
 2. Download all files listed under **Assets**:
    - `argos_packages.zip` (Translation models)
    - `base.pt` (Whisper speech recognition model)
