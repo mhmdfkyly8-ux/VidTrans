@@ -10,10 +10,10 @@ To run the program without manually installing libraries or downloading models:
 2. Download all files listed under **Assets**:
    - `argos_packages.zip` (Translation models)
    - `base.pt` (Whisper speech recognition model)
-   - `ffmpeg.exe` and `ffprobe.exe` (Video/audio processing tools)
+   - `ffmpeg.exe` and `ffprobe.exe` (Video/audio processing tools).
 3. Extract `argos_packages.zip` into the same folder as the program.
 4. Run `VidTrans.exe` (or run the Python script). The program works completely offline.
-5. to download `VidTrans.exe` this link sha256:b247c664a19ca3487f584600f9743ca9751a7e7fb4030d446868b39c9d12f266
+5. to download `VidTrans.exe` this link (https://github.com/mhmdfkyly8-ux/VidTrans/releases/download/v1.1/VidTrans.exe).
 
 ## 📂 Project Structure
 
