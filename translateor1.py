@@ -1,123 +1,73 @@
+# -*- coding: utf-8 -*-
 # ===================================================================
 # منع أي محاولة اتصال بالإنترنت (تعطيل Stanza نهائياً)
 # ===================================================================
 import os
 import sys
 from pathlib import Path
+
 os.environ["STANZA_RESOURCES_DIR"] = ""
 os.environ["ARGOS_DISABLE_AUTO_UPDATE"] = "1"
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 LOCAL_APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VidTrans"
 LOCAL_APP_DIR.mkdir(parents=True, exist_ok=True)
 
+import vidtrans_core as core
+
+core.configure_runtime_environment()
+
+
 def get_base_path():
-    if getattr(sys, 'frozen', False):
-        return Path(sys._MEIPASS)
-    return Path(__file__).parent
+    return str(core.get_base_path())
 
-def resolve_resource_folder(rel_paths, default_subdir):
-    """
-    البحث عن مورد في:
-    1) مجلد الحزمة/التطوير
-    2) مجلد LOCAL_APP_DIR
-    3) مسارات افتراضية
-    وإرجاع أول مسار موجود.
-    """
-    base = get_base_path()
-    candidates = [base / p for p in rel_paths]
-    candidates += [LOCAL_APP_DIR / p for p in rel_paths]
-    for c in candidates:
-        if c.exists():
-            return c
-    return LOCAL_APP_DIR / default_subdir
-
-# تحديد مسار الأدوات (ffmpeg/ffprobe) وأضفه إلى PATH الخاص بالعملية
-def setup_tools_path():
-    bin_candidates = [
-        get_base_path(),
-        LOCAL_APP_DIR / "bin",
-        LOCAL_APP_DIR,
-    ]
-    for d in bin_candidates:
-        if (d / "ffmpeg.exe").exists():
-            os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
-            return d
-    # إن لم يوجد، نضيف المسار الافتراضي على أي حال
-    os.environ["PATH"] = str(LOCAL_APP_DIR / "bin") + os.pathsep + os.environ.get("PATH", "")
-    return LOCAL_APP_DIR / "bin"
-
-TOOLS_DIR = setup_tools_path()
 
 def get_ffmpeg_path():
-    for d in [get_base_path(), LOCAL_APP_DIR / "bin", LOCAL_APP_DIR]:
-        p = d / "ffmpeg.exe"
-        if p.exists():
-            return str(p)
-    return "ffmpeg"
+    return core.get_ffmpeg_path()
+
 
 def get_ffprobe_path():
-    for d in [get_base_path(), LOCAL_APP_DIR / "bin", LOCAL_APP_DIR]:
-        p = d / "ffprobe.exe"
-        if p.exists():
-            return str(p)
-    return "ffprobe"
+    return core.get_ffprobe_path()
 
-def get_whisper_model_path():
-    # يبحث عن base.pt في الحزمة أو المجلد الثابت أو الكاش
-    candidates = [
-        get_base_path() / "base.pt",
-        LOCAL_APP_DIR / "models" / "base.pt",
-        LOCAL_APP_DIR / "base.pt",
-        Path.home() / ".cache" / "whisper" / "base.pt",
-    ]
-    for p in candidates:
-        if p.exists():
-            return str(p)
-    return None
 
-# تهيئة Argos بعد تحديد مساره (قبل استيراد package/translate)
-def setup_argos():
-    candidates = [
-        get_base_path() / "argos_packages" / "packages",
-        get_base_path() / "argos-translate" / "packages",
-        LOCAL_APP_DIR / "argos_packages" / "packages",
-        LOCAL_APP_DIR / "argos_packages",
-        Path(os.path.expanduser("~")) / "AppData" / "Roaming" / "argos-translate" / "packages",
-    ]
-    for c in candidates:
-        if (c / "en_ar").is_dir():
-            os.environ["ARGOS_PACKAGES_DIR"] = str(c)
-            import argostranslate.settings as argos_settings
-            argos_settings.packages_dir = Path(c)
-            return Path(c)
-    # إذا لم يوجد، نستخدم المسار الثابت ونترك رسالة الخطأ لاحقاً
-    fallback = LOCAL_APP_DIR / "argos_packages" / "packages"
-    os.environ["ARGOS_PACKAGES_DIR"] = str(fallback)
-    import argostranslate.settings as argos_settings
-    argos_settings.packages_dir = fallback
-    return fallback
+def patch_stanza():
+    """تعطيل Stanza لمنع أي اتصال بالإنترنت ومشكلة sentences"""
+    return core.patch_stanza()
 
-ARGOS_DIR = setup_argos()   
-        
-import tempfile
+
+# ===================================================================
+# قاموس المصطلحات التقنية (للاستخدام البرمجي/التوافق)
+# ===================================================================
+TECH_GLOSSARY = dict(core.DEFAULT_TECH_GLOSSARY)
+
+
+def translate_tech_terms(text):
+    glossary = core.load_glossary()
+    out = text or ""
+    for term, target in sorted(glossary.mapping.items(), key=lambda kv: -len(kv[0])):
+        out = glossary._replace_term(out, term, target)
+    return out
+
+
+# ===================================================================
+# المكتبات الأساسية للواجهة فقط (خفيفة وسريعة)
+# ===================================================================
+import queue
+import threading
+import time
+import warnings
 import subprocess
-import shutil
-import re
-from pathlib import Path
+import tempfile
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-# متغيرات عامة تُحمّل في الخلفية
-at = None
-apkg = None
-whisper = None
+warnings.filterwarnings("ignore", message="FP16 is not supported")
 
-# ===================================================================
-# مسارات موحدة للتطوير والتغليف (PyInstaller)
-# ===================================================================
-TMP_DIR = tempfile.gettempdir()
+STATUS_LOADING = "⏳ جاري تحميل النماذج..."
+STATUS_READY = "✅ النماذج جاهزة (بدون إنترنت)"
+STATUS_BTN_TRANSLATE = "🌐 ترجمة الفيديو إلى العربية"
 
-def get_base_path():
-    if getattr(sys, 'frozen', False):
-        return sys._MEIPASS
-    return os.path.dirname(os.path.abspath(__file__))
 
 def set_app_user_model_id():
     """ضروري لويندوز لإظهار أيقونة البرنامج في شريط المهام بشكل صحيح"""
@@ -129,6 +79,7 @@ def set_app_user_model_id():
             )
         except Exception:
             pass
+
 
 def set_window_icon(root):
     """تعيين الأيقونة للنافذة العلوية وشريط المهام"""
@@ -159,139 +110,10 @@ def set_window_icon(root):
     except Exception:
         pass
 
+
 def fix_ffmpeg_path():
-    base_path = get_base_path()
-    os.environ["PATH"] = base_path + os.pathsep + os.environ.get("PATH", "")
+    core.configure_runtime_environment()
 
-def get_ffmpeg_path():
-    ffmpeg_path = os.path.join(get_base_path(), "ffmpeg.exe")
-    if os.path.exists(ffmpeg_path):
-        return ffmpeg_path
-    return "ffmpeg"
-
-def get_ffprobe_path():
-    ffprobe_path = os.path.join(get_base_path(), "ffprobe.exe")
-    if os.path.exists(ffprobe_path):
-        return ffprobe_path
-    return "ffprobe"
-
-# ===================================================================
-# قاموس المصطلحات التقنية
-# ===================================================================
-TECH_GLOSSARY = {
-    "API": "واجهة برمجة التطبيقات",
-    "CPU": "وحدة المعالجة المركزية",
-    "GPU": "وحدة معالجة الرسوميات",
-    "RAM": "ذاكرة الوصول العشوائي",
-    "SSD": "قرص صلب حالة صلبة",
-    "HDD": "قرص صلب تقليدي",
-    "USB": "منفذ يو إس بي",
-    "AI": "الذكاء الاصطناعي",
-    "ML": "التعلم الآلي",
-    "DL": "التعلم العميق",
-    "NLP": "معالجة اللغة الطبيعية",
-    "CV": "رؤية الحاسوب",
-    "GUI": "واجهة المستخدم الرسومية",
-    "CLI": "واجهة سطر الأوامر",
-    "OS": "نظام التشغيل",
-    "IDE": "بيئة التطوير المتكاملة",
-    "SDK": "مجموعة أدوات التطوير",
-    "JSON": "جيسون",
-    "XML": "إكس إم إل",
-    "HTML": "لغة ترميز النصوص التشعبية",
-    "CSS": "أوراق الأنماط المتتالية",
-    "JS": "جافا سكريبت",
-    "Python": "بايثون",
-    "Java": "جافا",
-    "C++": "سي بلس بلس",
-    "C#": "سي شارب",
-    "PHP": "بي إتش بي",
-    "SQL": "إس كيو إل",
-    "NoSQL": "نو إس كيو إل",
-    "Git": "جيت",
-    "GitHub": "جيت هاب",
-    "VPN": "شبكة خاصة افتراضية",
-    "IP": "بروتوكول الإنترنت",
-    "IPv4": "الإصدار الرابع من بروتوكول الإنترنت",
-    "IPv6": "الإصدار السادس من بروتوكول الإنترنت",
-}
-
-def translate_tech_terms(text):
-    for eng, ar in TECH_GLOSSARY.items():
-        text = re.sub(r'\b' + re.escape(eng) + r'\b', ar, text, flags=re.IGNORECASE)
-    return text
-
-def force_translate(text, source='en', target='ar'):
-    try:
-        translated = at.translate(text, source, target)
-        translated = translate_tech_terms(translated)
-        return translated
-    except Exception:
-        try:
-            sentences = re.split(r'(?<=[.!?])\s+', text)
-            translated_sentences = []
-            for sent in sentences:
-                if sent.strip():
-                    translated_sentences.append(at.translate(sent, source, target))
-            return ' '.join(translated_sentences)
-        except Exception:
-            return text
-
-def patch_stanza():
-    """تعطيل Stanza لمنع أي اتصال بالإنترنت ومشكلة sentences"""
-    try:
-        import stanza
-        stanza.download = lambda *args, **kwargs: None
-
-        class DummySentence:
-            def __init__(self, text):
-                self.text = text
-                self.words = []
-
-        class DummyDocument:
-            def __init__(self, text):
-                self.sentences = [DummySentence(text)]
-                self.text = text
-
-        class DummyPipeline:
-            def __init__(self, *args, **kwargs):
-                pass
-            def __call__(self, text):
-                return DummyDocument(text)
-
-        stanza.Pipeline = DummyPipeline
-    except ImportError:
-        pass
-
-# ===================================================================
-# تهيئة Argos Translate
-# ===================================================================
-def _resolve_argos_packages_dir():
-    base = get_base_path()
-    candidates = [
-        os.path.join(base, "argos_packages", "packages"),
-        os.path.join(base, "argos-translate", "packages"),
-        os.path.join(base, "argos_packages"),
-        os.path.join(base, "argos-translate"),
-        os.path.join(os.path.expanduser("~"), "AppData", "Roaming", "argos-translate", "packages"),
-    ]
-    for c in candidates:
-        if os.path.isdir(c) and os.path.isdir(os.path.join(c, "en_ar")):
-            return Path(c)
-    for c in candidates:
-        if os.path.isdir(c):
-            return Path(c)
-    return Path(os.path.expanduser("~")) / "AppData" / "Roaming" / "argos-translate" / "packages"
-
-# ===================================================================
-# المكتبات الأساسية للواجهة فقط (خفيفة وسريعة)
-# ===================================================================
-import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
-import threading
-import warnings
-
-warnings.filterwarnings("ignore", message="FP16 is not supported")
 
 # ===================================================================
 # الكلاس الرئيسي
@@ -311,78 +133,97 @@ class SmartTranslator:
         self.whisper_model = None
         self.models_loaded = False
 
+        # --- backend state (no visual changes) ---
+        self._ui_queue = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._pipeline = core.VidTransPipeline(log_cb=self._log_from_thread)
+        self._closing = False
+
         self.create_widgets()
+        self.root.after(40, self._drain_ui_queue)
         threading.Thread(target=self.load_models_background, daemon=True).start()
 
-    def load_models_background(self):
-        global at, apkg, whisper
-
-        self.root.after(0, lambda: self.lbl_status.config(text="⏳ جاري تحميل النماذج...", fg="blue"))
-
+    # ------------------------------------------------------------------
+    # Thread-safe Tk dispatcher (throttled / coalesced through a queue)
+    # ------------------------------------------------------------------
+    def _post_ui(self, fn):
+        """Schedule a callable on the Tk main thread (safe from worker threads)."""
         try:
-            # 1) تعطيل Stanza قبل استيراد Argos
-            patch_stanza()
+            self._ui_queue.put(fn)
+        except Exception:
+            pass
 
-            # 2) ضبط مسار Argos قبل الاستيراد
-            pkgs_path = _resolve_argos_packages_dir()
-            os.environ["ARGOS_PACKAGES_DIR"] = str(pkgs_path)
+    def _drain_ui_queue(self):
+        if self._closing:
+            return
+        try:
+            for _ in range(100):
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception:
+                    core.log_warning("UI callback failed", exc_info=True)
+        finally:
+            if not self._closing:
+                try:
+                    self.root.after(40, self._drain_ui_queue)
+                except Exception:
+                    pass
 
-            import argostranslate.settings as argos_settings
-            argos_settings.packages_dir = pkgs_path
+    def _log_from_thread(self, msg):
+        core.log_info(msg)
 
-            import argostranslate.package as _apkg
-            import argostranslate.translate as _at
-            apkg = _apkg
-            at = _at
+    def _set_status(self, text, fg="blue"):
+        def _apply():
+            try:
+                self.lbl_status.config(text=text, fg=fg)
+            except Exception:
+                pass
+        self._post_ui(_apply)
 
-            if hasattr(apkg, "packages_dir"):
-                apkg.packages_dir = pkgs_path
+    def _show_error(self, title, message):
+        self._post_ui(lambda: messagebox.showerror(title, message))
 
-            packages_dir = str(pkgs_path)
-            if not os.path.exists(os.path.join(packages_dir, "en_ar")):
-                msg = f"نموذج en_ar غير موجود في:\n{packages_dir}"
-                self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", m))
-                self.root.after(0, lambda: self.lbl_status.config(text="❌ النماذج غير مكتملة", fg="red"))
-                return
+    def _show_info(self, title, message):
+        self._post_ui(lambda: messagebox.showinfo(title, message))
 
-            # 3) تحميل Whisper
-            import whisper as _whisper
-            whisper = _whisper
+    def _show_warning(self, title, message):
+        self._post_ui(lambda: messagebox.showwarning(title, message))
 
-            base_path = get_base_path()
-            candidates = [
-                os.path.join(base_path, "base.pt"),
-                os.path.join(base_path, "argos_packages", "packages", "whisper_models", "base.pt"),
-                os.path.join(base_path, "argos-translate", "packages", "whisper_models", "base.pt"),
-                os.path.join(os.path.expanduser("~"), ".cache", "whisper", "base.pt"),
-            ]
-            whisper_path = next((p for p in candidates if os.path.exists(p)), None)
+    # ------------------------------------------------------------------
+    # Models loading (background, lazy, offline)
+    # ------------------------------------------------------------------
+    def load_models_background(self):
+        self._set_status(STATUS_LOADING, "blue")
+        try:
+            self._pipeline.load_models()
+            self.whisper_model = self._pipeline.whisper_model
+            with self._state_lock:
+                self.models_loaded = True
 
-            if not whisper_path:
-                msg = "نموذج Whisper (base.pt) غير موجود!"
-                self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", m))
-                self.root.after(0, lambda: self.lbl_status.config(text="❌ النموذج غير موجود", fg="red"))
-                return
+            def _ready():
+                try:
+                    self.lbl_status.config(text=STATUS_READY, fg="green")
+                except Exception:
+                    pass
+                try:
+                    self.btn_translate.config(state=tk.NORMAL)
+                except Exception:
+                    pass
 
-            self.whisper_model = whisper.load_model(whisper_path, device="cpu")
-
-            # 4) التحقق من حزم Argos المثبتة
-            installed = apkg.get_installed_packages()
-            if not any(pkg.from_code == "en" and pkg.to_code == "ar" for pkg in installed):
-                msg = "نموذج en_ar غير مثبت في Argos"
-                self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", m))
-                self.root.after(0, lambda: self.lbl_status.config(text="❌ النماذج غير مكتملة", fg="red"))
-                return
-
-            self.models_loaded = True
-            self.root.after(0, lambda: self.lbl_status.config(text="✅ النماذج جاهزة (بدون إنترنت)", fg="green"))
-            self.root.after(0, lambda: self.btn_translate.config(state=tk.NORMAL))
-
+            self._post_ui(_ready)
         except Exception as exc:
             msg = str(exc)
-            self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", f"فشل تحميل النماذج:\n{m}"))
-            self.root.after(0, lambda: self.lbl_status.config(text="❌ فشل التحميل", fg="red"))
+            core.log_error("load_models_background failed: %s" % msg, exc_info=True)
+            self._show_error("خطأ", "فشل تحميل النماذج:\n%s" % msg)
+            self._set_status("❌ فشل التحميل", "red")
 
+    # ------------------------------------------------------------------
+    # UI (layout untouched)
+    # ------------------------------------------------------------------
     def create_widgets(self):
         frame_top = tk.Frame(self.root, bg="#f0f0f0")
         frame_top.pack(pady=10)
@@ -425,6 +266,7 @@ class SmartTranslator:
             self.video_path = path
             self.original_filename = os.path.basename(path)
             self.lbl_status.config(text=f"✅ {self.original_filename}", fg="green")
+            core.log_info("Video selected: %s" % path)
 
     def play_video(self):
         if not self.video_path or not os.path.exists(self.video_path):
@@ -436,6 +278,7 @@ class SmartTranslator:
             else:
                 subprocess.run(['xdg-open', self.video_path], check=True)
         except Exception as exc:
+            core.log_error("play_video failed: %s" % exc, exc_info=True)
             messagebox.showerror("خطأ", f"فشل تشغيل الفيديو: {exc}")
 
     def burn_subtitles(self):
@@ -452,7 +295,11 @@ class SmartTranslator:
         if not save_path:
             return
 
-        self.is_running = True
+        with self._state_lock:
+            self.is_running = True
+            segments_snapshot = list(self.subtitle_segments)
+            video_snapshot = self.video_path
+
         self.btn_translate.config(state=tk.DISABLED, text="⏳ جاري الدمج...")
         self.progress.start()
         self.txt_result.insert(tk.END, "⏳ جاري دمج الترجمة...\n")
@@ -460,156 +307,144 @@ class SmartTranslator:
 
         def burn_thread():
             try:
-                srt_path = os.path.join(TMP_DIR, "temp_subtitle.srt")
-                with open(srt_path, "w", encoding="utf-8") as f:
-                    for i, seg in enumerate(self.subtitle_segments, start=1):
-                        f.write(f"{i}\n")
-                        f.write(f"{self.format_time(seg['start'])} --> {self.format_time(seg['end'])}\n")
-                        f.write(f"{seg['translated']}\n\n")
-
-                srt_ffmpeg = srt_path.replace("\\", "/")
-                if len(srt_ffmpeg) > 1 and srt_ffmpeg[1] == ":":
-                    srt_ffmpeg = srt_ffmpeg[0] + "\\:" + srt_ffmpeg[2:]
-
-                ffmpeg_path = get_ffmpeg_path()
-                cmd = [
-                    ffmpeg_path, "-i", self.video_path,
-                    "-vf", f"subtitles='{srt_ffmpeg}':force_style='FontSize=24,PrimaryColour=&HFFFFFF,OutlineColour=&H000000,Outline=2'",
-                    "-c:a", "copy", save_path, "-y"
-                ]
-                subprocess.run(cmd, capture_output=True, check=True)
-                if os.path.exists(srt_path):
-                    os.remove(srt_path)
-
-                self.root.after(0, lambda p=save_path: messagebox.showinfo("نجاح", f"تم الحفظ في:\n{p}"))
-                self.root.after(0, lambda: self.lbl_status.config(text="✅ تم دمج الترجمة", fg="green"))
+                core.burn_subtitles_into_video(video_snapshot, segments_snapshot, save_path)
+                self._show_info("نجاح", f"تم الحفظ في:\n{save_path}")
+                self._set_status("✅ تم دمج الترجمة", "green")
             except Exception as exc:
-                msg = str(exc)
-                self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", f"فشل الدمج: {m}"))
+                m = str(exc)
+                core.log_error("burn_subtitles failed: %s" % m, exc_info=True)
+                self._show_error("خطأ", f"فشل الدمج: {m}")
             finally:
-                self.is_running = False
-                self.root.after(0, lambda: self.btn_translate.config(state=tk.NORMAL, text="🌐 ترجمة الفيديو إلى العربية"))
-                self.root.after(0, lambda: self.progress.stop())
+                with self._state_lock:
+                    self.is_running = False
+
+                def _reset():
+                    try:
+                        self.btn_translate.config(state=tk.NORMAL, text=STATUS_BTN_TRANSLATE)
+                    except Exception:
+                        pass
+                    try:
+                        self.progress.stop()
+                    except Exception:
+                        pass
+                self._post_ui(_reset)
 
         threading.Thread(target=burn_thread, daemon=True).start()
 
     def start_translation(self):
-        if self.is_running:
-            return
-        if not self.models_loaded:
-            messagebox.showwarning("تنبيه", "النماذج لم تُحمّل بعد.")
-            return
-        if not self.video_path or not os.path.exists(self.video_path):
-            messagebox.showwarning("تنبيه", "يرجى اختيار فيديو أولاً!")
-            return
+        with self._state_lock:
+            if self.is_running:
+                return
+            if not self.models_loaded:
+                self._show_warning("تنبيه", "النماذج لم تُحمّل بعد.")
+                return
+            if not self.video_path or not os.path.exists(self.video_path):
+                self._show_warning("تنبيه", "يرجى اختيار فيديو أولاً!")
+                return
+            self.is_running = True
+            video_snapshot = self.video_path
 
-        self.is_running = True
         self.btn_translate.config(state=tk.DISABLED, text="⏳ جاري العمل...")
         self.progress.start()
         self.txt_result.insert(tk.END, "⏳ بدء الترجمة...\n")
         self.txt_result.see(tk.END)
 
-        threading.Thread(target=self.translate_video, daemon=True).start()
+        threading.Thread(target=self.translate_video, args=(video_snapshot,), daemon=True).start()
 
-    def translate_video(self):
+    def translate_video(self, video_path=None):
+        video_snapshot = video_path or self.video_path
         try:
-            if not self.video_path or not os.path.exists(self.video_path):
+            if not video_snapshot or not os.path.exists(video_snapshot):
                 raise Exception("لا يوجد فيديو صالح.")
 
-            # استيراد MoviePy عند الحاجة فقط لتسريع الإقلاع
-            from moviepy import VideoFileClip
+            def status_cb(key):
+                if key in ("probe", "extracting"):
+                    self._set_status("⏳ استخراج الصوت...", "blue")
+                elif key == "transcribing":
+                    self._set_status("⏳ تقسيم الصوت...", "blue")
+                elif key == "translating":
+                    self._set_status("⏳ ترجمة النص...", "blue")
+                elif key == "loading":
+                    self._set_status(STATUS_LOADING, "blue")
 
-            audio_file = os.path.join(TMP_DIR, "temp_audio.wav")
-            self.root.after(0, lambda: self.lbl_status.config(text="⏳ استخراج الصوت...", fg="blue"))
-            video = VideoFileClip(self.video_path)
-            try:
-                video.audio.write_audiofile(audio_file, fps=16000, logger=None)
-            finally:
-                video.close()
+            def progress_cb(stage, done, total):
+                if stage == "transcribe" and total and done:
+                    self._set_status(f"⏳ معالجة مقطع {min(done, total)}/{total}...", "blue")
 
-            self.root.after(0, lambda: self.lbl_status.config(text="⏳ تقسيم الصوت...", fg="blue"))
-            segments = self.split_audio(audio_file, segment_duration=600)
+            result = self._pipeline.run(video_snapshot, status_cb=status_cb, progress_cb=progress_cb)
+            with self._state_lock:
+                self.subtitle_segments = result["segments"]
 
-            model = self.whisper_model
-            all_segments = []
-            full_text = ""
-            total = len(segments)
-            offset = 0
-
-            for i, seg in enumerate(segments):
-                self.root.after(0, lambda i=i, total=total: self.lbl_status.config(text=f"⏳ معالجة مقطع {i+1}/{total}...", fg="blue"))
-                result = model.transcribe(seg, language=None, fp16=False)
-                for seg_item in result["segments"]:
-                    start = seg_item["start"] + offset
-                    end = seg_item["end"] + offset
-                    text = seg_item["text"].strip()
-                    if text:
-                        if result.get("language") == "ja":
-                            intermediate = force_translate(text, 'ja', 'en')
-                            translated = force_translate(intermediate, 'en', 'ar')
-                        else:
-                            translated = force_translate(text, 'en', 'ar')
-
-                        all_segments.append({
-                            "start": start,
-                            "end": end,
-                            "original": text,
-                            "translated": translated
-                        })
-                        full_text += text + " "
-                offset += 600
-                if os.path.exists(seg):
-                    os.remove(seg)
-
-            self.subtitle_segments = all_segments
-            translated_full = "\n".join([seg["translated"] for seg in all_segments])
-            self.root.after(0, lambda: self.display_result(full_text, translated_full))
-
-            if os.path.exists(audio_file):
-                os.remove(audio_file)
-
-            self.root.after(0, lambda: self.lbl_status.config(text="✅ اكتملت الترجمة!", fg="green"))
-
+            full_text = result["full_text"]
+            translated_full = result["translated_full"]
+            self._post_ui(lambda: self.display_result(full_text, translated_full))
+            self._set_status("✅ اكتملت الترجمة!", "green")
         except Exception as exc:
             msg = str(exc)
-            self.root.after(0, lambda m=msg: messagebox.showerror("خطأ", f"فشل الترجمة:\n{m}"))
-            self.root.after(0, lambda m=msg: self.txt_result.insert(tk.END, f"❌ خطأ: {m}\n"))
+            core.log_error("translate_video failed: %s" % msg, exc_info=True)
+            self._show_error("خطأ", f"فشل الترجمة:\n{msg}")
+            self._post_ui(lambda m=msg: self._insert_error_line(m))
         finally:
-            self.is_running = False
-            self.root.after(0, lambda: self.btn_translate.config(state=tk.NORMAL, text="🌐 ترجمة الفيديو إلى العربية"))
-            self.root.after(0, lambda: self.progress.stop())
+            with self._state_lock:
+                self.is_running = False
 
+            def _reset():
+                try:
+                    self.btn_translate.config(state=tk.NORMAL, text=STATUS_BTN_TRANSLATE)
+                except Exception:
+                    pass
+                try:
+                    self.progress.stop()
+                except Exception:
+                    pass
+            self._post_ui(_reset)
+
+    def _insert_error_line(self, msg):
+        try:
+            self.txt_result.insert(tk.END, f"❌ خطأ: {msg}\n")
+            self.txt_result.see(tk.END)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Legacy helpers kept for compatibility (FFmpeg based, temp-safe)
+    # ------------------------------------------------------------------
     def split_audio(self, audio_path, segment_duration=600):
         ffmpeg_path = get_ffmpeg_path()
         segments = []
         duration = self.get_audio_duration(audio_path)
+        if duration <= 0:
+            return segments
         total_segments = int(duration // segment_duration) + (1 if duration % segment_duration > 0 else 0)
+        tmp_dir = tempfile.mkdtemp(prefix="VidTrans_split_")
         for i in range(total_segments):
             start = i * segment_duration
-            out_file = os.path.join(TMP_DIR, f"temp_segment_{i}.wav")
+            out_file = os.path.join(tmp_dir, f"temp_segment_{i}.wav")
             cmd = [
-                ffmpeg_path, "-i", audio_path, "-ss", str(start), "-t", str(segment_duration),
-                "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", out_file, "-y"
+                ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", str(start), "-i", audio_path, "-t", str(segment_duration),
+                "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", out_file
             ]
-            subprocess.run(cmd, capture_output=True, check=True)
+            try:
+                proc = core.run_subprocess(cmd)
+                if proc.returncode != 0:
+                    core.log_warning("split_audio ffmpeg failed: %s" % core._decode(proc.stderr)[-400:])
+                    continue
+            except Exception:
+                core.log_warning("split_audio failed for segment %d" % i, exc_info=True)
+                continue
             segments.append(out_file)
         return segments
 
     def get_audio_duration(self, audio_path):
-        ffprobe_path = get_ffprobe_path()
-        cmd = [
-            ffprobe_path, "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", audio_path
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        return float(result.stdout.strip())
+        try:
+            return float(core.probe_media(audio_path).get("duration") or 0.0)
+        except Exception:
+            core.log_warning("get_audio_duration failed", exc_info=True)
+            return 0.0
 
     def format_time(self, seconds):
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        millis = int((seconds % 1) * 1000)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+        return core.format_srt_time(seconds)
 
     def display_result(self, original, translated):
         self.txt_result.insert(tk.END, "\n" + "="*50 + "\n")
@@ -636,20 +471,27 @@ class SmartTranslator:
         )
         if path:
             try:
-                with open(path, "w", encoding="utf-8") as f:
-                    for i, seg in enumerate(self.subtitle_segments, start=1):
-                        f.write(f"{i}\n")
-                        f.write(f"{self.format_time(seg['start'])} --> {self.format_time(seg['end'])}\n")
-                        f.write(f"{seg['translated']}\n\n")
+                with self._state_lock:
+                    snapshot = list(self.subtitle_segments)
+                core.write_srt(snapshot, path)
                 messagebox.showinfo("نجاح", f"تم حفظ الترجمة في:\n{path}")
             except Exception as exc:
+                core.log_error("save_subtitle failed: %s" % exc, exc_info=True)
                 messagebox.showerror("خطأ", f"فشل الحفظ: {exc}")
 
     def clear_text(self):
         self.txt_result.delete(1.0, tk.END)
-        self.subtitle_segments = []
+        with self._state_lock:
+            self.subtitle_segments = []
+
 
 if __name__ == "__main__":
+    core.configure_runtime_environment()
+    core.setup_logging()
+    core.install_excepthook()
+    if os.environ.get("VIDTRANS_SELFTEST") == "1":
+        sys.exit(core.run_selftest_from_env())
+    core.block_network_if_requested()
     set_app_user_model_id()
     fix_ffmpeg_path()
     root = tk.Tk()
@@ -659,5 +501,5 @@ if __name__ == "__main__":
         pyi_splash.close()
     except Exception:
         pass
-    
+
     root.mainloop()
